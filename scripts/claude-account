@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Orca가 새로 여는 Claude의 계정을 맥과 VM에서 한 번에 바꾼다. 이미 돌고 있는 대화는 그대로다.
+#
+#   claude-account                 지금 계정과 고를 수 있는 계정을 보여 준다
+#   claude-account <메일 주소>     맥과 VM을 모두 그 계정으로 바꾼다
+set -uo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+email=$(printf %s "${1:-}" | tr '[:upper:]' '[:lower:]')
+if [ -n "$email" ] && ! [[ $email =~ ^[a-z0-9._%+-]+@[a-z0-9.-]+$ ]]; then
+  sed -n '2,5p' "$0"
+  exit 1
+fi
+
+orca_on() { # 맥 또는 VM에서 orca account 명령을 돌린다
+  local where=$1
+  shift
+  if [ "$where" = 맥 ]; then
+    /Applications/Orca.app/Contents/Resources/bin/orca account "$@" --agent claude --json
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=10 dev-vm orca-ide account "$@" --agent claude --json </dev/null
+  fi
+}
+
+# 처음 로그인한 계정은 system이라는 이름으로, 나중에 더한 계정은 id로 고른다.
+# shellcheck disable=SC2016
+now='(.result.activeAccountId as $id | [.result.accounts[]? | select(.id == $id) | .email][0]) // .result.systemDefaultEmail // "기본 로그인"'
+all='[.result.systemDefaultEmail, .result.accounts[]?.email] | map(select(.)) | unique | join(", ")'
+# shellcheck disable=SC2016
+pick='if (.result.systemDefaultEmail // "" | ascii_downcase) == $e then "system"
+  else [.result.accounts[]? | select((.email // "" | ascii_downcase) == $e) | .id][0] // "" end'
+
+failed=0
+for where in 맥 VM; do
+  if ! list=$(orca_on "$where" list 2>/dev/null); then
+    echo "$where: Orca에 연결하지 못했습니다."
+    failed=1
+    continue
+  fi
+  if [ -z "$email" ]; then
+    echo "$where: 지금 $(jq -r "$now" <<<"$list") / 고를 수 있는 계정: $(jq -r "$all" <<<"$list")"
+    continue
+  fi
+  id=$(jq -r --arg e "$email" "$pick" <<<"$list")
+  if [ -z "$id" ]; then
+    echo "$where: 등록되지 않은 계정입니다. 등록된 계정: $(jq -r "$all" <<<"$list")"
+    failed=1
+    continue
+  fi
+  orca_on "$where" select --account "$id" >/dev/null 2>&1
+  got=$(orca_on "$where" list 2>/dev/null | jq -r "$now")
+  if [ "$(printf %s "$got" | tr '[:upper:]' '[:lower:]')" = "$email" ]; then
+    echo "$where: $got 로 바꿨습니다."
+  else
+    echo "$where: 바꾸지 못했습니다. 지금 계정: $got"
+    failed=1
+  fi
+done
+exit $failed
